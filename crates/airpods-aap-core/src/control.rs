@@ -1,6 +1,6 @@
 //! Pure interpretation of the observed heart-rate control frames.
 
-use crate::HEART_RATE_MARKER;
+use crate::heart_rate::is_heart_rate_marker;
 
 const ENVELOPE: &[u8] = b"\x04\x00\x04\x00\x17\x00\x00\x00";
 const FIXED_WORD: &[u8] = b"\x10\x00";
@@ -203,9 +203,7 @@ impl ControlFrameSummary {
             ),
             bootstrap_tail_10: observed_bootstrap(frame, BOOTSTRAP_10),
             bootstrap_tail_11_12_13: observed_bootstrap(frame, BOOTSTRAP_11_12_13),
-            heart_rate_marker_present: frame
-                .windows(HEART_RATE_MARKER.len())
-                .any(|bytes| bytes == HEART_RATE_MARKER),
+            heart_rate_marker_present: frame.windows(6).any(is_heart_rate_marker),
         }
     }
 }
@@ -221,9 +219,51 @@ pub fn is_service_ack_candidate_shape(frame: &[u8]) -> bool {
 
 #[must_use]
 pub fn is_observed_service_ack(frame: &[u8], service_id: u8) -> bool {
-    matches!(service_id, 0x0e | 0x13)
+    matches!(service_id, 0x0e | 0x13 | 0x14 | 0x54)
         && is_service_ack_candidate_shape(frame)
         && observed_body(frame, &[ACK_REMAINDER, &[service_id]].concat())
+}
+
+/// Recognizes the RTBuddy non-zero service error response
+/// (`4A <len> 08 <service> 10 <nonzero varint>`). Newer AirPods Pro 3
+/// firmware answers the legacy `0x13` start command with such an error
+/// instead of an ACK.
+#[must_use]
+pub fn is_observed_service_error(frame: &[u8], service_id: u8) -> bool {
+    if !is_service_ack_candidate_shape(frame) {
+        return false;
+    }
+    let mut index = 12;
+    while index + 5 < frame.len() {
+        if frame[index] == 0x4a {
+            let length = usize::from(frame[index + 1]);
+            if length >= 4
+                && index + 2 + length <= frame.len()
+                && frame[index + 2] == 0x08
+                && frame[index + 3] == service_id
+                && frame[index + 4] == 0x10
+            {
+                let mut value: u64 = 0;
+                let mut shift: u32 = 0;
+                let limit = index + 2 + length;
+                let mut cursor = index + 5;
+                while cursor < limit && shift < 35 {
+                    let byte = frame[cursor];
+                    value |= u64::from(byte & 0x7f) << shift;
+                    cursor += 1;
+                    if byte & 0x80 == 0 {
+                        break;
+                    }
+                    shift += 7;
+                }
+                if value != 0 {
+                    return true;
+                }
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 #[must_use]
@@ -234,6 +274,7 @@ pub fn is_connect4_ack(frame: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HEART_RATE_MARKER;
 
     fn frame(identifier: &[u8], body: &[u8]) -> Vec<u8> {
         let mut result = ENVELOPE.to_vec();
@@ -291,6 +332,23 @@ mod tests {
             ControlFrameSummary::from_frame(&good).word_u16_10_11,
             Some(8)
         );
+    }
+
+    #[test]
+    fn newer_firmware_service_acks_and_errors() {
+        let ack14 = frame(b"\x01", b"\x10\x01\x4a\x02\x08\x14");
+        assert!(is_observed_service_ack(&ack14, 0x14));
+        assert!(!is_observed_service_ack(&ack14, 0x13));
+        let ack54 = frame(b"\x01", b"\x10\x01\x4a\x02\x08\x54");
+        assert!(is_observed_service_ack(&ack54, 0x54));
+
+        let error = frame(
+            b"\x81\x49",
+            b"\x10\x01\x3a\x06\x08\x13\x1a\x02\x04\x05\x4a\x08\x08\x13\x10\xc2\x85\x80\x80\x0e",
+        );
+        assert!(is_observed_service_error(&error, 0x13));
+        assert!(!is_observed_service_error(&error, 0x14));
+        assert!(!is_observed_service_ack(&error, 0x13));
     }
 
     #[test]

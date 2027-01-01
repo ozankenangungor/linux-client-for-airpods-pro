@@ -256,6 +256,9 @@ class _ActivationTransportView:
     def send_heart_rate_command(self, command: HeartRateCommand) -> None:
         self._transport.send_heart_rate_command(command)
 
+    def send_aux_command(self, payload: bytes) -> None:
+        self._transport.send_aux_command(payload)
+
     async def receive(self, timeout: float) -> bytes:
         return await self._transport.receive(timeout)
 
