@@ -49,7 +49,7 @@ from airpods_hr.heart_rate_session import (
     HeartRateNoSamplesError,
     HeartRateSessionResult,
 )
-from airpods_hr.protocol import AAP_PSM, HEART_RATE_MARKER, HeartRateCommand
+from airpods_hr.protocol import AAP_PSM, HEART_RATE_MARKERS, HeartRateCommand
 from airpods_hr.sdp import (
     REQUIRED_BLUEZ_SDP_COMPATIBILITY_UUIDS,
     BlueZSDPServiceRecord,
@@ -294,6 +294,8 @@ class CoexistenceTransport(Protocol):
     def send_handshake_request(self) -> None: ...
 
     def send_heart_rate_command(self, command: HeartRateCommand) -> None: ...
+
+    def send_aux_command(self, payload: bytes) -> None: ...
 
     def arm_hr_stream_observation(self) -> None: ...
 
@@ -1190,6 +1192,14 @@ class KernelL2CAPTransport:
         self._send(command.payload)
         self._application_payloads_sent += 1
 
+    def send_aux_command(self, payload: bytes) -> None:
+        if not isinstance(payload, bytes) or not payload:
+            raise TypeError("payload must be non-empty bytes")
+        if self._application_payloads_sent < 1:
+            raise RuntimeError("AAP handshake has not been sent")
+        self._send(payload)
+        self._application_payloads_sent += 1
+
     async def receive(self, timeout: float) -> bytes:
         if not self._collecting or self._socket is None or self._closed:
             raise RuntimeError("AAP receive collection is not active")
@@ -1219,7 +1229,7 @@ class KernelL2CAPTransport:
         received = bytes(frame)
         if self._hr_stream_observation_active:
             self._hr_stream_frames_observed += 1
-            if HEART_RATE_MARKER in received:
+            if any(marker in received for marker in HEART_RATE_MARKERS):
                 self._hr_stream_frames_with_marker += 1
             if (
                 len(self._hr_stream_frame_summaries)

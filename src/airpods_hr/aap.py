@@ -304,6 +304,19 @@ class BumbleAAPTransport:
         self._raw_channel.write(command.payload)
         self._policy.sent(False)
 
+    def send_aux_command(self, payload: bytes) -> None:
+        """Send one firmware-compatibility command on an active channel."""
+
+        legality = self._policy.send_legality(False)
+        if legality == 1:
+            raise AAPReceiveStateError("AAP receive collection is not active")
+        if not isinstance(payload, bytes) or not payload:
+            raise TypeError("payload must be non-empty bytes")
+        if legality == 3:
+            raise AAPReceiveStateError("AAP handshake has not been sent")
+        self._raw_channel.write(payload)
+        self._policy.sent(False)
+
     async def receive(self, timeout: float) -> bytes:
         if self._queue is None:
             raise AAPReceiveStateError("AAP receive collection is not active")

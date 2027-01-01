@@ -1,7 +1,21 @@
 use core::fmt;
 
-/// Marker immediately preceding a canonical heart-rate report in an AAP frame.
+/// Legacy marker immediately preceding a canonical heart-rate report in an AAP frame.
 pub const HEART_RATE_MARKER: [u8; 6] = [0x3a, 0x16, 0x08, 0x13, 0x1a, 0x12];
+
+/// RTBuddy service ids that have been observed carrying heart-rate reports.
+/// 0x13 is `HEARTRATE` (older firmware), 0x14 `HEARTRATEv2`, and 0x54
+/// `HEARTRATE_COMMAND` (newer firmware).
+pub const HEART_RATE_SERVICE_IDS: [u8; 3] = [0x13, 0x14, 0x54];
+
+/// Returns whether a six-byte window is a supported heart-rate report marker.
+#[must_use]
+pub fn is_heart_rate_marker(window: &[u8]) -> bool {
+    window.len() == 6
+        && window[..3] == [0x3a, 0x16, 0x08]
+        && HEART_RATE_SERVICE_IDS.contains(&window[3])
+        && window[4..6] == [0x1a, 0x12]
+}
 
 /// Exact size of a canonical heart-rate report.
 pub const HEART_RATE_REPORT_SIZE: usize = 18;
@@ -81,7 +95,7 @@ impl std::error::Error for HeartRateParseError {}
 pub fn parse_heart_rate_packet(packet: &[u8]) -> Result<HeartRateReport, HeartRateParseError> {
     let marker_offset = packet
         .windows(HEART_RATE_MARKER.len())
-        .position(|window| window == HEART_RATE_MARKER)
+        .position(is_heart_rate_marker)
         .ok_or(HeartRateParseError::MarkerNotFound)?;
     let report_offset = marker_offset + HEART_RATE_MARKER.len();
     let available = packet.len() - report_offset;
@@ -125,4 +139,21 @@ pub fn parse_heart_rate_packet(packet: &[u8]) -> Result<HeartRateReport, HeartRa
         ]),
         raw_report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_observed_rtbuddy_service_markers() {
+        for service_id in HEART_RATE_SERVICE_IDS {
+            let mut packet = vec![0_u8; 8];
+            packet.extend_from_slice(&[0x3a, 0x16, 0x08, service_id, 0x1a, 0x12]);
+            packet.extend_from_slice(&[1, 90, 9, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0]);
+            let report = parse_heart_rate_packet(&packet).unwrap();
+            assert_eq!(report.bpm, 90);
+        }
+        assert!(!is_heart_rate_marker(&[0x3a, 0x16, 0x08, 0x20, 0x1a, 0x12]));
+    }
 }

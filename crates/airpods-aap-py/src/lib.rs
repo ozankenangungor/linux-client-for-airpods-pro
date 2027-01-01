@@ -498,6 +498,11 @@ fn is_observed_service_ack(frame: &Bound<'_, PyBytes>, service_id: u8) -> bool {
 }
 
 #[pyfunction]
+fn is_observed_service_error(frame: &Bound<'_, PyBytes>, service_id: u8) -> bool {
+    airpods_aap_core::is_observed_service_error(frame.as_bytes(), service_id)
+}
+
+#[pyfunction]
 fn is_service_ack_candidate_shape(frame: &Bound<'_, PyBytes>) -> bool {
     airpods_aap_core::is_service_ack_candidate_shape(frame.as_bytes())
 }
@@ -782,6 +787,7 @@ fn _airpods_aap_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(summarize_aap_frame, module)?)?;
     module.add_function(wrap_pyfunction!(summarize_control_frame, module)?)?;
     module.add_function(wrap_pyfunction!(is_observed_service_ack, module)?)?;
+    module.add_function(wrap_pyfunction!(is_observed_service_error, module)?)?;
     module.add_function(wrap_pyfunction!(is_service_ack_candidate_shape, module)?)?;
     module.add_function(wrap_pyfunction!(is_connect4_ack, module)?)?;
     module.add("HubRequestError", module.py().get_type::<HubRequestError>())?;

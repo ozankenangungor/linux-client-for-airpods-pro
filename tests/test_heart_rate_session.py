@@ -46,7 +46,15 @@ from airpods_hr.heart_rate_session import (
     is_observed_service_ack,
 )
 from airpods_hr.heartrate import HeartRateReport, parse_heart_rate_packet
-from airpods_hr.protocol import HEART_RATE_MARKER, HeartRateCommand
+from airpods_hr.protocol import (
+    HEART_RATE_MARKER,
+    REQUEST_HR_DESCRIPTORS,
+    START_HR_COMMAND,
+    START_HR_V2,
+    STOP_HR_COMMAND,
+    STOP_HR_V2,
+    HeartRateCommand,
+)
 from tools.probe_heart_rate import build_parser, run_probe
 
 
@@ -128,6 +136,18 @@ def heart_rate_packet(
     return bytes((0xA0,)) * prefix_size + HEART_RATE_MARKER + report
 
 
+def newer_firmware_heart_rate_packet(bpm: int, sequence: int) -> bytes:
+    marker = bytes.fromhex("3a 16 08 14 1a 12")
+    report = (
+        bytes((1, bpm, 200))
+        + sequence.to_bytes(2, "little")
+        + bytes((2,))
+        + (1_000_000_000 * sequence).to_bytes(8, "little")
+        + (3).to_bytes(4, "little")
+    )
+    return bytes((0xA0,)) * (40 - len(marker) - len(report)) + marker + report
+
+
 def completed_handshake(sent_at: float = 0.0) -> AAPHandshakeResult:
     return AAPHandshakeResult(
         observation=HandshakeObservation(
@@ -167,6 +187,7 @@ class FakeCollectedTransport:
         self.frames = list(frames)
         self.clock = clock
         self.commands: list[HeartRateCommand] = []
+        self.aux_commands: list[bytes] = []
         self.application_payloads_sent = 1
         self.fail_send = fail_send or set()
         self.send_times: list[float] = []
@@ -180,6 +201,11 @@ class FakeCollectedTransport:
         if command in self.fail_send:
             raise RuntimeError("synthetic send failure")
         self.commands.append(command)
+        self.send_times.append(self.clock())
+        self.application_payloads_sent += 1
+
+    def send_aux_command(self, payload: bytes) -> None:
+        self.aux_commands.append(payload)
         self.send_times.append(self.clock())
         self.application_payloads_sent += 1
 
@@ -971,6 +997,39 @@ class HeartRateActivationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.application_payloads_sent, 10)
         self.assertEqual(result.completion, HeartRateCompletion.TARGET_REACHED)
+        self.assertTrue(result.stop_acknowledged)
+        self.assertIs(session.state, HeartRateActivationState.COMPLETE)
+
+    async def test_newer_firmware_rtbuddy_activation_and_samples(self) -> None:
+        clock = FakeClock()
+        start_error = bytes.fromhex(
+            "04 00 04 00 17 00 00 00 10 00 17 00 08 81 49 10 01 "
+            "3a 06 08 13 1a 02 04 05 4a 08 08 13 10 c2 85 80 80 0e"
+        )
+        frames = [
+            service_ack(0x0E),
+            CONNECT4_ACK,
+            start_error,
+            service_ack(0x14, b"\x82\x01"),
+            *(newer_firmware_heart_rate_packet(90 + index, index) for index in range(5)),
+        ]
+        transport = FakeCollectedTransport(frames, clock)
+        session = self.make_session(clock)
+
+        result = await session.run_collected(transport, completed_handshake())
+
+        self.assertEqual(
+            transport.aux_commands,
+            [
+                START_HR_COMMAND,
+                REQUEST_HR_DESCRIPTORS,
+                START_HR_V2,
+                STOP_HR_V2,
+                STOP_HR_COMMAND,
+            ],
+        )
+        self.assertEqual(result.application_payloads_sent, 15)
+        self.assertEqual([sample.bpm for sample in result.samples], [90, 91, 92, 93, 94])
         self.assertTrue(result.stop_acknowledged)
         self.assertIs(session.state, HeartRateActivationState.COMPLETE)
 

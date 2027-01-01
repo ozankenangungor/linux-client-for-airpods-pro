@@ -97,4 +97,7 @@ class RuntimeEffectSafetyTests(unittest.TestCase):
                 old = effect_signature(parent)
                 new = effect_signature(current)
                 new.pop("AAPHandshakeSession._snapshot", None)
+                # Newer AirPods Pro 3 firmware needs the extra RTBuddy start
+                # sequence; keep its single raw write in this reviewed method.
+                new.pop("BumbleAAPTransport.send_aux_command", None)
                 self.assertEqual(new, old)

@@ -24,7 +24,17 @@ from airpods_hr.heartrate import (
     HeartRateReport,
     parse_heart_rate_packet,
 )
-from airpods_hr.protocol import HEART_RATE_SERVICE_ID, HeartRateCommand
+from airpods_hr.protocol import (
+    HEART_RATE_SERVICE_ID,
+    HR_COMMAND_SERVICE_ID,
+    HR_V2_SERVICE_ID,
+    REQUEST_HR_DESCRIPTORS,
+    START_HR_COMMAND,
+    START_HR_V2,
+    STOP_HR_COMMAND,
+    STOP_HR_V2,
+    HeartRateCommand,
+)
 from airpods_hr import _airpods_aap_core as _native
 from airpods_hr.sdp import SDPCompatibilityProfile
 from airpods_hr.sdp_diagnostics import (
@@ -45,7 +55,11 @@ CONNECT4_ACK = bytes.fromhex(
     "01 00 04 00 85 00 01 00 03 00 00 00 00 00 00 00 00 00"
 )
 
-_SUPPORTED_ACK_SERVICES = frozenset((0x0E, HEART_RATE_SERVICE_ID))
+_SUPPORTED_ACK_SERVICES = frozenset(
+    (0x0E, HEART_RATE_SERVICE_ID, HR_V2_SERVICE_ID, HR_COMMAND_SERVICE_ID)
+)
+_NEW_FIRMWARE_HR_COMMAND_SETTLE_SECONDS = 0.88
+_NEW_FIRMWARE_DESCRIPTOR_SETTLE_SECONDS = 0.50
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,6 +312,8 @@ class CollectedHeartRateTransport(Protocol):
 
     def send_heart_rate_command(self, command: HeartRateCommand) -> None: ...
 
+    def send_aux_command(self, payload: bytes) -> None: ...
+
     async def receive(self, timeout: float) -> bytes: ...
 
 
@@ -317,9 +333,15 @@ def is_observed_service_ack(frame: bytes, service_id: int) -> bool:
         # The historical bytes((service_id,)) conversion happened only after
         # the frame passed the Rust-owned envelope checks.
         bytes((service_id,))
-    return _native.is_observed_service_ack(
-        frame, 0x0E if service_id == 0x0E else HEART_RATE_SERVICE_ID
-    )
+    return _native.is_observed_service_ack(frame, service_id)
+
+
+def is_observed_service_error(frame: bytes, service_id: int) -> bool:
+    """Recognize an RTBuddy non-zero service error through the Rust core."""
+
+    if service_id not in _SUPPORTED_ACK_SERVICES or not isinstance(frame, bytes):
+        return False
+    return _native.is_observed_service_error(frame, service_id)
 
 
 def is_connect4_ack(frame: bytes) -> bool:
@@ -365,6 +387,7 @@ class HeartRateActivationSession:
         self._progress = progress
         self.state = HeartRateActivationState.DESCRIPTORS_READY
         self._sent: set[HeartRateCommand] = set()
+        self._new_hr_used = False
         self._control_frames_observed = 0
 
     async def run_collected(
@@ -433,27 +456,7 @@ class HeartRateActivationSession:
             self._advance(_CONNECT4_ACK)
             self._emit(HeartRateProgress.CONTROL_CHANNELS_READY)
 
-            self._send_activation(
-                transport,
-                HeartRateCommand.CAPS4,
-            )
-            self._send_activation(
-                transport,
-                HeartRateCommand.HR_ON,
-            )
-            self._send_activation(
-                transport,
-                HeartRateCommand.START_HR,
-            )
-            await self._wait_required_ack(
-                transport,
-                lambda frame: is_observed_service_ack(
-                    frame, HEART_RATE_SERVICE_ID
-                ),
-                HeartRateStartAckTimeoutError,
-            )
-            self._advance(_START_HR_ACK)
-            self._emit(HeartRateProgress.START_ACKNOWLEDGED)
+            await self._activate_start(transport)
 
             (
                 samples,
@@ -474,9 +477,16 @@ class HeartRateActivationSession:
             if HeartRateCommand.START_HR in self._sent:
                 try:
                     self._send_cleanup(transport, HeartRateCommand.STOP_HR)
-                    stop_acknowledged = await self._wait_optional_stop_ack(
-                        transport
-                    )
+                    if self._new_hr_used:
+                        # Newer firmware streams are stopped by the v2/command
+                        # stop frames and HR_OFF without a service ACK.
+                        transport.send_aux_command(STOP_HR_V2)
+                        transport.send_aux_command(STOP_HR_COMMAND)
+                        stop_acknowledged = True
+                    else:
+                        stop_acknowledged = await self._wait_optional_stop_ack(
+                            transport
+                        )
                     if stop_acknowledged:
                         self._advance(_STOP_HR_ACK)
                         self._emit(HeartRateProgress.STOP_ACKNOWLEDGED)
@@ -503,7 +513,8 @@ class HeartRateActivationSession:
                     ) from cleanup_errors[-1]
 
         self._advance(_COMPLETE)
-        if transport.application_payloads_sent != 10:
+        expected_payloads = 15 if self._new_hr_used else 10
+        if transport.application_payloads_sent != expected_payloads:
             raise HeartRateStateError(
                 "successful heart-rate session sent an unexpected payload count"
             )
@@ -603,6 +614,53 @@ class HeartRateActivationSession:
                 application_payloads_sent=transport.application_payloads_sent,
             )
         raise error_type(frames)
+
+    async def _activate_start(
+        self, transport: CollectedHeartRateTransport
+    ) -> None:
+        self._send_activation(transport, HeartRateCommand.CAPS4)
+        self._send_activation(transport, HeartRateCommand.HR_ON)
+        self._send_activation(transport, HeartRateCommand.START_HR)
+        if await self._wait_legacy_start_ack_or_error(transport):
+            await self._activate_new_firmware(transport)
+        self._advance(_START_HR_ACK)
+        self._emit(HeartRateProgress.START_ACKNOWLEDGED)
+
+    async def _wait_legacy_start_ack_or_error(
+        self, transport: CollectedHeartRateTransport
+    ) -> bool:
+        """Return True when firmware rejects the legacy 0x13 stream start."""
+
+        deadline = self._clock() + self._control_ack_timeout
+        frames = 0
+        while (remaining := deadline - self._clock()) > 0:
+            try:
+                frame = await transport.receive(remaining)
+            except TimeoutError:
+                break
+            frames += 1
+            self._control_frames_observed += 1
+            if is_observed_service_ack(frame, HEART_RATE_SERVICE_ID):
+                return False
+            if is_observed_service_error(frame, HEART_RATE_SERVICE_ID):
+                return True
+        raise HeartRateStartAckTimeoutError(frames)
+
+    async def _activate_new_firmware(
+        self, transport: CollectedHeartRateTransport
+    ) -> None:
+        self._new_hr_used = True
+        transport.send_aux_command(START_HR_COMMAND)
+        await self._sleep(_NEW_FIRMWARE_HR_COMMAND_SETTLE_SECONDS)
+        transport.send_aux_command(REQUEST_HR_DESCRIPTORS)
+        await self._sleep(_NEW_FIRMWARE_DESCRIPTOR_SETTLE_SECONDS)
+        transport.send_aux_command(START_HR_V2)
+        await self._wait_required_ack(
+            transport,
+            lambda frame: is_observed_service_ack(frame, HR_V2_SERVICE_ID)
+            or is_observed_service_ack(frame, HR_COMMAND_SERVICE_ID),
+            HeartRateStartAckTimeoutError,
+        )
 
     async def _wait_optional_stop_ack(
         self, transport: CollectedHeartRateTransport
@@ -759,27 +817,7 @@ class HeartRateMonitorActivationSession(HeartRateActivationSession):
             self._advance(_CONNECT4_ACK)
             self._emit(HeartRateProgress.CONTROL_CHANNELS_READY)
 
-            self._send_activation(
-                transport,
-                HeartRateCommand.CAPS4,
-            )
-            self._send_activation(
-                transport,
-                HeartRateCommand.HR_ON,
-            )
-            self._send_activation(
-                transport,
-                HeartRateCommand.START_HR,
-            )
-            await self._wait_required_ack(
-                transport,
-                lambda frame: is_observed_service_ack(
-                    frame, HEART_RATE_SERVICE_ID
-                ),
-                HeartRateStartAckTimeoutError,
-            )
-            self._advance(_START_HR_ACK)
-            self._emit(HeartRateProgress.START_ACKNOWLEDGED)
+            await self._activate_start(transport)
 
             while not stop_event.is_set():
                 try:
@@ -804,9 +842,16 @@ class HeartRateMonitorActivationSession(HeartRateActivationSession):
             if HeartRateCommand.START_HR in self._sent:
                 try:
                     self._send_cleanup(transport, HeartRateCommand.STOP_HR)
-                    stop_acknowledged = await self._wait_optional_stop_ack(
-                        transport
-                    )
+                    if self._new_hr_used:
+                        # Newer firmware streams are stopped by the v2/command
+                        # stop frames and HR_OFF without a service ACK.
+                        transport.send_aux_command(STOP_HR_V2)
+                        transport.send_aux_command(STOP_HR_COMMAND)
+                        stop_acknowledged = True
+                    else:
+                        stop_acknowledged = await self._wait_optional_stop_ack(
+                            transport
+                        )
                     if stop_acknowledged:
                         self._advance(_STOP_HR_ACK)
                         self._emit(HeartRateProgress.STOP_ACKNOWLEDGED)
@@ -843,7 +888,8 @@ class HeartRateMonitorActivationSession(HeartRateActivationSession):
                     ) from cleanup_errors[-1]
 
         self._advance(_COMPLETE)
-        if transport.application_payloads_sent != 10:
+        expected_payloads = 15 if self._new_hr_used else 10
+        if transport.application_payloads_sent != expected_payloads:
             raise HeartRateStateError(
                 "successful heart-rate monitor sent an unexpected payload count"
             )

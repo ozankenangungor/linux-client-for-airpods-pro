@@ -34,12 +34,13 @@ pub use analysis::{
     AapFrameSummary, AapType2bFrameSummary, DescriptorEvidence, RecordSuffixSummary,
 };
 pub use control::{
-    ControlFrameSummary, is_connect4_ack, is_observed_service_ack, is_service_ack_candidate_shape,
+    ControlFrameSummary, is_connect4_ack, is_observed_service_ack, is_observed_service_error,
+    is_service_ack_candidate_shape,
 };
 
 pub use heart_rate::{
-    HEART_RATE_MARKER, HEART_RATE_REPORT_ID, HEART_RATE_REPORT_SIZE, HeartRateParseError,
-    HeartRateReport, SourceSide, parse_heart_rate_packet,
+    HEART_RATE_MARKER, HEART_RATE_REPORT_ID, HEART_RATE_REPORT_SIZE, HEART_RATE_SERVICE_IDS,
+    HeartRateParseError, HeartRateReport, SourceSide, parse_heart_rate_packet,
 };
 pub use production::{
     ProductionError, ProductionEvent, ProductionOperation, ProductionState, production_operation,
